@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""name-clips -- rename REAPER clips to a character's lines from a script.
+
+The workflow this automates: a theatre/dubbing script numbers each character's
+cues ("Ole1:", "Ole8B:", "RK 22:"), the recorded clips on that character's track
+are named with the bare cue numbers ("1", "8B"), and the clips should end up
+labelled with the line that was said.
+
+    name-clips --script show.pages --character Ole --track "Spog Ready"
+    name-clips --script show.pages --character Ole --track "Spog Ready" --apply
+
+Dry run by default: it prints what it WOULD do and changes nothing. Add --apply
+to write the names. Clips with no matching cue are always left alone.
+
+Reads .pages (exported through Pages), .docx, .txt and .md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+class ScriptError(Exception):
+    """A failure worth showing without a Python traceback."""
+
+
+# ---------------------------------------------------------------------------
+# Getting text out of the script
+# ---------------------------------------------------------------------------
+
+
+def docx_paragraphs(path: Path) -> list[str]:
+    with zipfile.ZipFile(path) as z:
+        root = ET.fromstring(z.read("word/document.xml"))
+    out = []
+    for para in root.iter(f"{{{WORD_NS}}}p"):
+        out.append("".join(t.text or "" for t in para.iter(f"{{{WORD_NS}}}t")))
+    return out
+
+
+def pages_paragraphs(path: Path) -> list[str]:
+    """Modern .pages files are IWA (compressed protobuf) with no plain-text or
+    PDF payload, so the only faithful route is to have Pages itself export."""
+    if not Path("/Applications/Pages.app").exists():
+        raise ScriptError("Pages is not installed, so a .pages file cannot be read. "
+                          "Export it to .docx by hand and pass that instead.")
+    tmpdir = Path(tempfile.mkdtemp(prefix="name-clips-"))
+    try:
+        out = tmpdir / "export.docx"
+        script = f'''
+        tell application "Pages"
+            set d to open POSIX file {json.dumps(str(path))}
+            export d to file ((POSIX file {json.dumps(str(out))}) as text) as Microsoft Word
+            close d saving no
+        end tell
+        '''
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if proc.returncode != 0 or not out.exists():
+            raise ScriptError(f"Pages export failed: {proc.stderr.strip() or 'no output'}")
+        return docx_paragraphs(out)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def read_script(path: Path) -> list[str]:
+    if not path.exists():
+        raise ScriptError(f"no such file: {path}")
+    suffix = path.suffix.lower()
+    if suffix == ".pages":
+        return pages_paragraphs(path)
+    if suffix == ".docx":
+        return docx_paragraphs(path)
+    if suffix in (".txt", ".md"):
+        return path.read_text(encoding="utf-8", errors="replace").split("\n")
+    raise ScriptError(f"unsupported script format {suffix!r} (use .pages, .docx, .txt)")
+
+
+# ---------------------------------------------------------------------------
+# Turning paragraphs into cues
+# ---------------------------------------------------------------------------
+
+
+def cue_pattern(names: list[str]) -> re.Pattern:
+    """Matches 'Ole1:', 'Ole 7', 'Ole8B :', 'RK 22:' at the start of a line.
+
+    The cue number may carry a trailing letter (8B is a continuation of 8), and
+    the colon is optional because scripts are not typed consistently.
+    """
+    alternatives = "|".join(re.escape(n) for n in names)
+    # The letter suffix is grouped WITH its optional space so that "Ole3 :" does
+    # not capture the space as part of the number.
+    return re.compile(rf"^\s*(?:{alternatives})\s*(\d+(?:\s*[A-Za-z])?)\s*:?\s*(.*)$", re.I)
+
+
+def strip_directions(text: str) -> str:
+    """Remove stage directions and page numbers -- neither is spoken."""
+    text = re.sub(r"\([^)]*\)", " ", text)
+    text = re.sub(r"\([^)]*$", " ", text)          # unclosed, running to end of line
+    text = re.sub(r"\s{3,}\d{1,3}\s*$", " ", text)  # page number trailing the line
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def first_words(text: str, limit: int) -> str:
+    """First `limit` words, where a word is a token containing a letter or digit.
+
+    Bare punctuation tokens ('–', '!') ride along without counting, which is what
+    makes 'Chasse Pas de bourre – glissade -glissade' come out at six words.
+    """
+    out, count = [], 0
+    for token in text.split():
+        out.append(token)
+        if re.search(r"[^\W_]", token, re.UNICODE):
+            count += 1
+            if count >= limit:
+                break
+    return " ".join(out)
+
+
+def extract_cues(paragraphs: list[str], names: list[str], limit: int) -> dict[str, dict]:
+    pattern = cue_pattern(names)
+    cues: dict[str, dict] = {}
+    for lineno, para in enumerate(paragraphs):
+        match = pattern.match(para)
+        if not match:
+            continue
+        number = re.sub(r"\s+", "", match.group(1)).upper()
+        cleaned = strip_directions(match.group(2))
+        cues[number] = {
+            "line": lineno,
+            "raw": match.group(2),
+            "clean": cleaned,
+            "short": first_words(cleaned, limit),
+        }
+    return cues
+
+
+def sort_key(number: str):
+    digits = re.match(r"\d+", number)
+    return (int(digits.group()) if digits else 0, number)
+
+
+# ---------------------------------------------------------------------------
+# Talking to REAPER
+# ---------------------------------------------------------------------------
+
+
+def load_rc():
+    path = Path(__file__).resolve().parent / "rc"
+    spec = importlib.util.spec_from_loader(
+        "rc_cli", importlib.machinery.SourceFileLoader("rc_cli", str(path))
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def lua_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def fetch_clips(rc, track: str) -> list[str]:
+    source = f"""
+    local tr = L.the_track({lua_string(track)})
+    local out = {{}}
+    for n, item in ipairs(L.track_items(tr)) do out[n] = L.take_name(item) or "" end
+    return out
+    """
+    envelope = rc.run_lua(source, desc=f"list clips on {track}", readonly=True)
+    if not envelope.get("ok"):
+        raise ScriptError(envelope.get("error", "could not read the track"))
+    return envelope.get("value") or []
+
+
+def build_rename_job(track: str, mapping: dict[str, str], character: str) -> str:
+    entries = "\n".join(
+        f"  [{lua_string(clip)}] = {lua_string(name)}," for clip, name in mapping.items()
+    )
+    return f"""-- @desc: Name {character} clips from the script
+local MAP = {{
+{entries}
+}}
+
+local tr = L.the_track({lua_string(track)})
+
+-- Refuse on duplicate clip names: renaming the wrong take is invisible until
+-- someone plays the show back.
+local seen, dupes = {{}}, {{}}
+for _, item in ipairs(L.track_items(tr)) do
+  local n = L.take_name(item)
+  if n and MAP[n] then
+    if seen[n] then dupes[#dupes + 1] = n end
+    seen[n] = true
+  end
+end
+if #dupes > 0 then
+  error("duplicate clip names on the track: " .. table.concat(dupes, ", "), 0)
+end
+
+local renamed, missing = {{}}, {{}}
+for _, item in ipairs(L.track_items(tr)) do
+  local current = L.take_name(item)
+  if current and MAP[current] then
+    L.set_take_name(item, MAP[current])
+    renamed[#renamed + 1] = {{ clip = current, name = L.take_name(item) }}
+  end
+end
+for clip in pairs(MAP) do
+  if not seen[clip] then missing[#missing + 1] = clip end
+end
+return {{ renamed_count = #renamed, renamed = renamed, not_found = missing }}
+"""
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="name-clips", description=__doc__.split("\n")[0])
+    parser.add_argument("--script", required=True, type=Path, help=".pages, .docx or .txt")
+    parser.add_argument("--character", required=True,
+                        help="cue prefix in the script, e.g. Ole")
+    parser.add_argument("--track", required=True, help="REAPER track holding the clips")
+    parser.add_argument("--alias", action="append", default=[],
+                        help="another name the script uses for the same character "
+                             "(repeatable), e.g. --alias Spøgelset")
+    parser.add_argument("--words", type=int, default=6, help="word limit (default 6)")
+    parser.add_argument("--format", default="{character}{number}: {line}",
+                        help="name template (default '{character}{number}: {line}')")
+    parser.add_argument("--apply", action="store_true",
+                        help="actually rename; without this it is a dry run")
+    parser.add_argument("--list-cues", action="store_true",
+                        help="just list the cues found in the script and exit; "
+                             "does not need REAPER running")
+    args = parser.parse_args(argv)
+
+    try:
+        names = [args.character] + args.alias
+        cues = extract_cues(read_script(args.script), names, args.words)
+        if not cues:
+            raise ScriptError(
+                f"no cues found for {args.character!r}. Check the spelling, or pass "
+                f"--alias if the script labels the character differently in places."
+            )
+
+        if args.list_cues:
+            print(f"{len(cues)} cue(s) for {args.character} in {args.script.name}\n")
+            width = max(len(n) for n in cues)
+            for number in sorted(cues, key=sort_key):
+                short = cues[number]["short"] or "-- no text after the cue"
+                print(f"{number.ljust(width)}  {short}")
+            return 0
+
+        rc = load_rc()
+        clips = fetch_clips(rc, args.track)
+
+        mapping, blanks, unmatched = {}, [], []
+        for clip in clips:
+            cue = cues.get(clip.upper())
+            if cue is None:
+                unmatched.append(clip)
+            elif not cue["short"]:
+                blanks.append(clip)
+            else:
+                mapping[clip] = args.format.format(
+                    character=args.character, number=clip, line=cue["short"]
+                )
+
+        width = max((len(c) for c in clips), default=4)
+        print(f"{'CLIP'.ljust(width)}  NEW NAME")
+        print("-" * (width + 60))
+        for clip in clips:
+            if clip in mapping:
+                print(f"{clip.ljust(width)}  {mapping[clip]}")
+            elif clip in blanks:
+                print(f"{clip.ljust(width)}  -- cue exists but has no text, left alone")
+            else:
+                print(f"{clip.ljust(width)}  -- no cue in script, left alone")
+
+        unused = [n for n in cues if n not in {c.upper() for c in clips}]
+        print(f"\n{len(mapping)} of {len(clips)} clips would be renamed")
+        if unused:
+            print(f"cues in the script with no clip: {', '.join(sorted(unused, key=sort_key))}")
+
+        if not mapping:
+            raise ScriptError("nothing to rename")
+
+        if not args.apply:
+            print("\ndry run -- nothing changed. Re-run with --apply to write these names.")
+            return 0
+
+        job = build_rename_job(args.track, mapping, args.character)
+        envelope = rc.run_lua(job, desc=f"Name {args.character} clips from the script",
+                              timeout=60)
+        if not envelope.get("ok"):
+            raise ScriptError(envelope.get("error", "rename failed"))
+        value = envelope["value"]
+        print(f"\nrenamed {value['renamed_count']} clip(s)")
+        if envelope.get("backup"):
+            print(f"backup: {envelope['backup']}")
+        print(f"undo point: {envelope.get('undo')}")
+        return 0
+
+    except ScriptError as exc:
+        print(f"name-clips: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # rc raises its own error type we cannot name here
+        print(f"name-clips: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

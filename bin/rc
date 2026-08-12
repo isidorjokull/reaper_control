@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""rc -- command-line client for the reaper_control bridge.
+
+Talks to a REAPER session three ways, cheapest first:
+
+  fast lane   HTTP on :8080 (REAPER's web control API) for transport and the
+              track list. No bridge needed.
+  OSC         UDP to :8000 for fire-and-forget transport and actions.
+  bridge      A Lua job spooled through ~/.reaper_control/ and executed inside
+              REAPER with the full ReaScript API. Everything else.
+
+Standard library only, by design: this has to keep working after a Python
+upgrade without anyone remembering to reinstall dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(os.environ.get("REAPER_CONTROL_ROOT", Path.home() / ".reaper_control"))
+JOBS = ROOT / "jobs"
+RESULTS = ROOT / "results"
+LOGS = ROOT / "logs"
+STATUS = ROOT / "bridge.status"
+
+WEB_HOST = os.environ.get("REAPER_WEB_HOST", "127.0.0.1")
+WEB_PORT = int(os.environ.get("REAPER_WEB_PORT", "8080"))
+OSC_HOST = os.environ.get("REAPER_OSC_HOST", "127.0.0.1")
+OSC_PORT = int(os.environ.get("REAPER_OSC_PORT", "8000"))
+
+# The bridge refreshes its status file every second; allow generous slack for a
+# REAPER that is briefly busy rendering or loading a project.
+STATUS_STALE_AFTER = 8.0
+POLL_INTERVAL = 0.01
+DEFAULT_TIMEOUT = 20.0
+
+REAPER_RESOURCE = Path.home() / "Library" / "Application Support" / "REAPER"
+
+
+class RcError(Exception):
+    """A failure worth showing the user without a Python traceback."""
+
+
+# ---------------------------------------------------------------------------
+# Bridge status
+# ---------------------------------------------------------------------------
+
+
+def read_status() -> dict | None:
+    try:
+        data = json.loads(STATUS.read_text())
+    except (OSError, ValueError):
+        return None
+    age = time.time() - float(data.get("ts", 0))
+    data["age"] = round(age, 2)
+    data["alive"] = age < STATUS_STALE_AFTER
+    return data
+
+
+def require_bridge() -> dict:
+    status = read_status()
+    if status and status["alive"]:
+        return status
+    if status:
+        raise RcError(
+            f"bridge status is {status['age']}s stale -- REAPER may be busy or the "
+            f"bridge stopped. Try: rc start"
+        )
+    raise RcError("bridge is not running. Start it with: rc start")
+
+
+# ---------------------------------------------------------------------------
+# Job submission
+# ---------------------------------------------------------------------------
+
+
+def new_job_id() -> str:
+    """Timestamp-prefixed so lexicographic order equals chronological order --
+    that is what makes the bridge's plain filename sort a FIFO queue."""
+    now = time.time()
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(now))
+    micros = int((now % 1) * 1_000_000)
+    return f"{stamp}-{micros:06d}-{random.randrange(16**4):04x}"
+
+
+def submit(source: str, desc: str | None = None, readonly: bool = False,
+           backup: bool = True) -> str:
+    JOBS.mkdir(parents=True, exist_ok=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+
+    headers = []
+    if desc:
+        headers.append(f"-- @desc: {desc}")
+    if readonly:
+        headers.append("-- @readonly: true")
+    if not backup:
+        headers.append("-- @backup: false")
+    body = "\n".join(headers + [source]) if headers else source
+
+    job_id = new_job_id()
+    tmp = JOBS / f".tmp-{job_id}.lua"
+    tmp.write_text(body, encoding="utf-8")
+    # Atomic within the filesystem: the bridge ignores dotfiles, so it can never
+    # read a half-written job.
+    tmp.rename(JOBS / f"{job_id}.lua")
+    return job_id
+
+
+def await_result(job_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    path = RESULTS / f"{job_id}.json"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            try:
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise RcError(f"unreadable result for {job_id}: {exc}") from exc
+            path.unlink(missing_ok=True)
+            return envelope
+        time.sleep(POLL_INTERVAL)
+
+    # A timeout usually means the bridge died, so say which one it was.
+    (JOBS / f"{job_id}.lua").unlink(missing_ok=True)
+    status = read_status()
+    if not status:
+        raise RcError(f"timed out after {timeout}s -- bridge is not running. Try: rc start")
+    if not status["alive"]:
+        raise RcError(f"timed out after {timeout}s -- bridge last responded {status['age']}s ago")
+    raise RcError(f"timed out after {timeout}s -- job is still running inside REAPER")
+
+
+def run_lua(source: str, desc: str | None = None, readonly: bool = False,
+            backup: bool = True, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    require_bridge()
+    job_id = submit(source, desc=desc, readonly=readonly, backup=backup)
+    return await_result(job_id, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Fast lane: REAPER web control API
+# ---------------------------------------------------------------------------
+
+
+def web(command: str, timeout: float = 5.0) -> str:
+    url = f"http://{WEB_HOST}:{WEB_PORT}/_/{command}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except urllib.error.URLError as exc:
+        raise RcError(
+            f"web API unreachable at {WEB_HOST}:{WEB_PORT} ({exc.reason}). "
+            f"Check REAPER > Preferences > Control/OSC/web."
+        ) from exc
+
+
+def parse_web_table(text: str) -> list[list[str]]:
+    return [line.split("\t") for line in text.splitlines() if line.strip()]
+
+
+# ---------------------------------------------------------------------------
+# OSC
+# ---------------------------------------------------------------------------
+
+
+def osc_pad(data: bytes) -> bytes:
+    """OSC pads every chunk to a 4-byte boundary with at least one null."""
+    return data + b"\0" * (4 - len(data) % 4)
+
+
+def osc_message(address: str, args: list) -> bytes:
+    packet = osc_pad(address.encode("utf-8"))
+    tags = ","
+    payload = b""
+    for arg in args:
+        if isinstance(arg, bool):
+            tags += "T" if arg else "F"
+        elif isinstance(arg, int):
+            tags += "i"
+            payload += struct.pack(">i", arg)
+        elif isinstance(arg, float):
+            tags += "f"
+            payload += struct.pack(">f", arg)
+        else:
+            tags += "s"
+            payload += osc_pad(str(arg).encode("utf-8"))
+    return packet + osc_pad(tags.encode("utf-8")) + payload
+
+
+def osc_send(address: str, args: list) -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.sendto(osc_message(address, args), (OSC_HOST, OSC_PORT))
+    finally:
+        sock.close()
+
+
+def coerce_osc_arg(raw: str):
+    if raw.lower() in ("true", "false"):
+        return raw.lower() == "true"
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        return raw
+
+
+# ---------------------------------------------------------------------------
+# Starting the bridge
+# ---------------------------------------------------------------------------
+
+
+def find_bridge_command_id() -> str | None:
+    """Look up the named command ID REAPER assigned to bridge.lua.
+
+    ReaScripts get an ID only once they are registered in the Actions list, and
+    it is recorded in reaper-kb.ini as:
+        SCR 4 0 RS<hash> "Custom: bridge.lua" reaper_control/bridge.lua
+    """
+    kb = REAPER_RESOURCE / "reaper-kb.ini"
+    try:
+        text = kb.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if not line.startswith("SCR "):
+            continue
+        if "bridge.lua" not in line:
+            continue
+        parts = line.split()
+        if len(parts) >= 4 and parts[3].startswith("RS"):
+            return "_" + parts[3]
+    return None
+
+
+REGISTER_HINT = """\
+bridge.lua is not registered as a REAPER action yet -- a one-time step:
+
+  1. In REAPER:  Actions > Show action list...
+  2. Click "New action..." > "Load ReaScript..."
+  3. Choose:     {script}
+  4. Select the new "Script: bridge.lua" action and click "Run"
+
+After that the bridge starts automatically with REAPER, and `rc start` can
+restart it on its own."""
+
+
+def cmd_start(args) -> int:
+    status = read_status()
+    if status and status["alive"] and not args.force:
+        print(f"bridge already running (project: {status.get('project') or 'untitled'})")
+        return 0
+
+    command_id = find_bridge_command_id()
+    if not command_id:
+        script = REAPER_RESOURCE / "Scripts" / "reaper_control" / "bridge.lua"
+        print(REGISTER_HINT.format(script=script), file=sys.stderr)
+        return 2
+
+    web(command_id)
+    for _ in range(50):
+        time.sleep(0.1)
+        status = read_status()
+        if status and status["alive"]:
+            print(f"bridge started (project: {status.get('project') or 'untitled'})")
+            return 0
+    raise RcError(f"fired action {command_id} but the bridge never reported in")
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+
+def emit(envelope: dict, raw: bool = False) -> int:
+    """Print a bridge result. Returns the process exit code."""
+    if raw:
+        print(json.dumps(envelope, indent=2, ensure_ascii=False))
+        return 0 if envelope.get("ok") else 1
+
+    for line in envelope.get("log") or []:
+        print(f"| {line}", file=sys.stderr)
+
+    if not envelope.get("ok"):
+        print(f"error: {envelope.get('error')}", file=sys.stderr)
+        if envelope.get("traceback"):
+            print(envelope["traceback"], file=sys.stderr)
+        return 1
+
+    value = envelope.get("value")
+    if value is not None:
+        print(json.dumps(value, indent=2, ensure_ascii=False))
+    if envelope.get("backup"):
+        print(f"# backup: {envelope['backup']}", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_eval(args) -> int:
+    source = sys.stdin.read() if args.source == "-" else args.source
+    envelope = run_lua(source, desc=args.desc, readonly=args.readonly,
+                       backup=not args.no_backup, timeout=args.timeout)
+    return emit(envelope, args.json)
+
+
+def cmd_run(args) -> int:
+    path = Path(args.file)
+    if not path.exists():
+        raise RcError(f"no such file: {path}")
+    envelope = run_lua(path.read_text(encoding="utf-8"), desc=args.desc or path.name,
+                       readonly=args.readonly, backup=not args.no_backup,
+                       timeout=args.timeout)
+    return emit(envelope, args.json)
+
+
+def cmd_status(args) -> int:
+    status = read_status()
+    if not status:
+        print("bridge: not running", file=sys.stderr)
+    elif not status["alive"]:
+        print(f"bridge: stale ({status['age']}s since last heartbeat)", file=sys.stderr)
+    else:
+        print(f"bridge: alive        v{status.get('version')} "
+              f"(heartbeat {status['age']}s ago)")
+        print(f"project:             {status.get('project') or 'untitled'}")
+        print(f"reaper:              {status.get('reaper')}")
+        print(f"jobs done/failed:    {status.get('jobs_done')}/{status.get('jobs_failed')}")
+
+    try:
+        transport = parse_web_table(web("TRANSPORT"))
+        if transport:
+            row = transport[0]
+            states = {"0": "stopped", "1": "playing", "2": "paused",
+                      "5": "recording", "6": "record-paused"}
+            print(f"web api:             up (transport {states.get(row[1], row[1])}, "
+                  f"pos {float(row[2]):.3f}s)")
+    except RcError as exc:
+        print(f"web api:             {exc}", file=sys.stderr)
+
+    return 0 if (status and status["alive"]) else 1
+
+
+def cmd_tracks(args) -> int:
+    rows = parse_web_table(web("TRACK"))
+    out = []
+    for row in rows:
+        if len(row) < 4 or row[0] != "TRACK":
+            continue
+        out.append({"idx": int(row[1]), "name": row[2],
+                    "volume": float(row[4]) if len(row) > 4 else None})
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_transport(args) -> int:
+    rows = parse_web_table(web("TRANSPORT"))
+    if not rows:
+        raise RcError("no transport data returned")
+    row = rows[0]
+    print(json.dumps({
+        "playstate": int(row[1]),
+        "position": float(row[2]),
+        "repeat": row[3] == "1",
+        "position_str": row[4] if len(row) > 4 else None,
+    }, indent=2))
+    return 0
+
+
+def cmd_snapshot(args) -> int:
+    source = f"return L.snapshot({'true' if args.items else 'false'})"
+    envelope = run_lua(source, desc="snapshot", readonly=True, timeout=args.timeout)
+    return emit(envelope, args.json)
+
+
+def cmd_action(args) -> int:
+    for ident in args.id:
+        osc_send(f"/action/{ident}" if ident.isdigit() else "/action",
+                 [] if ident.isdigit() else [ident])
+    print(f"sent {len(args.id)} action(s) over OSC")
+    return 0
+
+
+def cmd_osc(args) -> int:
+    osc_send(args.address, [coerce_osc_arg(a) for a in args.args])
+    print(f"sent {args.address} {args.args} to {OSC_HOST}:{OSC_PORT}")
+    return 0
+
+
+def cmd_logs(args) -> int:
+    path = LOGS / "bridge.log"
+    if not path.exists():
+        raise RcError(f"no log yet at {path}")
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    print("\n".join(lines[-args.lines:]))
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    ok = True
+
+    def check(label, passed, detail=""):
+        nonlocal ok
+        ok = ok and passed
+        print(f"  {'PASS' if passed else 'FAIL'}  {label}{'  -- ' + detail if detail else ''}")
+
+    print("reaper_control doctor")
+    running = subprocess.run(["pgrep", "-x", "REAPER"], capture_output=True).returncode == 0
+    check("REAPER is running", running)
+
+    script = REAPER_RESOURCE / "Scripts" / "reaper_control" / "bridge.lua"
+    check("bridge.lua installed", script.exists(), str(script))
+
+    startup = REAPER_RESOURCE / "Scripts" / "__startup.lua"
+    check("__startup.lua installed", startup.exists(), str(startup))
+
+    cmd_id = find_bridge_command_id()
+    check("registered as an action", bool(cmd_id), cmd_id or "run: rc start")
+
+    status = read_status()
+    check("bridge responding", bool(status and status["alive"]),
+          f"{status['age']}s since heartbeat" if status else "no status file")
+
+    try:
+        web("TRANSPORT")
+        check("web API on :%d" % WEB_PORT, True)
+    except RcError as exc:
+        check("web API on :%d" % WEB_PORT, False, str(exc))
+
+    try:
+        osc_send("/time", [])
+        check("OSC socket to :%d" % OSC_PORT, True, "sent (UDP is fire-and-forget)")
+    except OSError as exc:
+        check("OSC socket to :%d" % OSC_PORT, False, str(exc))
+
+    return 0 if ok else 1
+
+
+def cmd_clean(args) -> int:
+    removed = 0
+    for directory in (JOBS, RESULTS):
+        if not directory.exists():
+            continue
+        for path in directory.iterdir():
+            path.unlink()
+            removed += 1
+    print(f"removed {removed} spool file(s)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="rc", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_job_flags(p):
+        p.add_argument("--desc", help="undo point name shown in REAPER")
+        p.add_argument("--readonly", action="store_true",
+                       help="no undo block, no backup (for pure queries)")
+        p.add_argument("--no-backup", action="store_true", help="skip the project snapshot")
+        p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+        p.add_argument("--json", action="store_true", help="print the full result envelope")
+
+    p = sub.add_parser("eval", help="run inline Lua in REAPER ('-' reads stdin)")
+    p.add_argument("source")
+    add_job_flags(p)
+    p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("run", help="run a .lua file in REAPER")
+    p.add_argument("file")
+    add_job_flags(p)
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("status", help="bridge and web API health")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("start", help="start the bridge inside REAPER")
+    p.add_argument("--force", action="store_true", help="restart even if already alive")
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("tracks", help="list tracks (fast lane, no bridge)")
+    p.set_defaults(func=cmd_tracks)
+
+    p = sub.add_parser("transport", help="transport state (fast lane, no bridge)")
+    p.set_defaults(func=cmd_transport)
+
+    p = sub.add_parser("snapshot", help="full project state via the bridge")
+    p.add_argument("--items", action="store_true", help="include every media item")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("action", help="fire REAPER action ids over OSC")
+    p.add_argument("id", nargs="+")
+    p.set_defaults(func=cmd_action)
+
+    p = sub.add_parser("osc", help="send a raw OSC message")
+    p.add_argument("address")
+    p.add_argument("args", nargs="*")
+    p.set_defaults(func=cmd_osc)
+
+    p = sub.add_parser("logs", help="tail the bridge log")
+    p.add_argument("-n", "--lines", type=int, default=40)
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("doctor", help="diagnose the whole setup")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("clean", help="clear the job/result spool")
+    p.set_defaults(func=cmd_clean)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except RcError as exc:
+        print(f"rc: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
